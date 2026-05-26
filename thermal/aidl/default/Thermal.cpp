@@ -32,8 +32,9 @@
 #include <map>
 #include <system_error>
 #include <charconv>
+#include <unistd.h>
 
-#define SYSFS_TEMPERATURE_CPU       "/sys/class/thermal/thermal_zone0/temp"
+#define LEGACY_SYSFS_TEMPERATURE_CPU "/sys/class/thermal/thermal_zone0/temp"
 #define CPU_NUM_MAX                 Thermal::getNumCpu()
 #define CPU_USAGE_PARAS_NUM         5
 #define CPU_USAGE_FILE              "/proc/stat"
@@ -197,30 +198,78 @@ static int recv_vsock(int *vsock_fd)
     return 0;
 }
 
-static int get_soc_pkg_temperature(float* temp)
-{
-    float fTemp = 0;
-    int len = 0;
-    FILE *file = NULL;
+static std::string S_CPU_THERMAL_ZONE_TEMP_PATH;
 
-    file = fopen(SYSFS_TEMPERATURE_CPU, "r");
-
+static bool read_temperature_from_path(const std::string& path, float* temp) {
+    FILE* file = fopen(path.c_str(), "r");
     if (file == NULL) {
-        ALOGE("%s: failed to open file: %s", __func__, strerror(errno));
-        return -errno;
+        return false;
     }
 
-    len = fscanf(file, "%f", &fTemp);
-    if (len < 0) {
-        ALOGE("%s: failed to read file: %s", __func__, strerror(errno));
-        fclose(file);
-        return -errno;
-    }
-
+    float fTemp = 0;
+    int len = fscanf(file, "%f", &fTemp);
     fclose(file);
-    *temp = fTemp / TEMP_UNIT;
+    if (len < 0) {
+        return false;
+    }
 
-    return 0;
+    *temp = fTemp / TEMP_UNIT;
+    return true;
+}
+
+static std::string find_cpu_thermal_zone_temp_path(bool enable_logging) {
+    static const char* kPreferredTypes[] = {"x86_pkg_temp", "processor", nullptr};
+    const std::string thermal_base = "/sys/class/thermal/";
+    std::map<std::string, std::string> matches;
+
+    DIR* dir = opendir(thermal_base.c_str());
+    if (!dir) {
+        if (enable_logging) {
+            ALOGE("Failed to open directory: %s - %s", thermal_base.c_str(), strerror(errno));
+        }
+        return "";
+    }
+
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (entry->d_type != DT_LNK && entry->d_type != DT_DIR) {
+            continue;
+        }
+        std::string zone_name = entry->d_name;
+        if (zone_name.rfind("thermal_zone", 0) != 0) {
+            continue;
+        }
+
+        std::string type_path = thermal_base + zone_name + "/type";
+        std::ifstream type_file(type_path);
+        if (!type_file.is_open()) {
+            continue;
+        }
+
+        std::string zone_type;
+        if (!std::getline(type_file, zone_type)) {
+            continue;
+        }
+
+        std::string temp_path = thermal_base + zone_name + "/temp";
+        if (access(temp_path.c_str(), R_OK) != 0) {
+            continue;
+        }
+        matches[zone_type] = temp_path;
+    }
+    closedir(dir);
+
+    for (const char** type = kPreferredTypes; *type != nullptr; ++type) {
+        auto it = matches.find(*type);
+        if (it != matches.end()) {
+            if (enable_logging) {
+                ALOGI("Using CPU thermal zone with type=%s at %s", it->first.c_str(),
+                      it->second.c_str());
+            }
+            return it->second;
+        }
+    }
+    return "";
 }
 
 // --- Constants ---
@@ -470,6 +519,58 @@ AllCpuTemperatures get_cpu_temperatures(bool enable_logging = true) {
     return all_temps;
 }
 
+static int get_cpu_temperature(float* temp, bool enable_logging = false) {
+    if (temp == nullptr) {
+        return -EINVAL;
+    }
+
+    if (!S_CPU_THERMAL_ZONE_TEMP_PATH.empty()) {
+        if (read_temperature_from_path(S_CPU_THERMAL_ZONE_TEMP_PATH, temp)) {
+            return 0;
+        }
+        if (enable_logging) {
+            ALOGW("Failed to read cached CPU thermal zone path: %s",
+                  S_CPU_THERMAL_ZONE_TEMP_PATH.c_str());
+        }
+        S_CPU_THERMAL_ZONE_TEMP_PATH.clear();
+    }
+
+    S_CPU_THERMAL_ZONE_TEMP_PATH = find_cpu_thermal_zone_temp_path(enable_logging);
+    if (!S_CPU_THERMAL_ZONE_TEMP_PATH.empty()) {
+        if (read_temperature_from_path(S_CPU_THERMAL_ZONE_TEMP_PATH, temp)) {
+            return 0;
+        }
+        S_CPU_THERMAL_ZONE_TEMP_PATH.clear();
+    }
+
+    AllCpuTemperatures temps = get_cpu_temperatures(enable_logging);
+    if (!isnan(temps.package_temperature)) {
+        *temp = temps.package_temperature;
+        if (enable_logging) {
+            ALOGI("Using coretemp package temperature (%.1f C)", *temp);
+        }
+        return 0;
+    }
+    if (!isnan(temps.max_core_temp)) {
+        *temp = temps.max_core_temp;
+        if (enable_logging) {
+            ALOGI("Using coretemp max core temperature (%.1f C)", *temp);
+        }
+        return 0;
+    }
+
+    if (access(LEGACY_SYSFS_TEMPERATURE_CPU, R_OK) == 0 &&
+        read_temperature_from_path(LEGACY_SYSFS_TEMPERATURE_CPU, temp)) {
+        if (enable_logging) {
+            ALOGI("Using legacy thermal_zone0 temperature (%.1f C)", *temp);
+        }
+        return 0;
+    }
+
+    ALOGE("%s: no CPU temperature source available", __func__);
+    return -ENOENT;
+}
+
 Thermal::Thermal() {
     mCheckThread = std::thread(&Thermal::CheckThermalServerity, this);
     mCheckThread.detach();
@@ -479,7 +580,6 @@ void Thermal::CheckThermalServerity() {
     float temp = NAN;
     int res = -1;
     int vsock_fd;
-    bool is_pkg_temp_present = false;
     bool first_iteration_logging_enabled = true;
 
     kTempThreshold.hotThrottlingThresholds = {{NAN, NAN, NAN, NAN, NAN, 99, 108}};
@@ -487,26 +587,15 @@ void Thermal::CheckThermalServerity() {
 
     if (!connect_vsock(&vsock_fd))
         is_vsock_present = true;
-    if (access(SYSFS_TEMPERATURE_CPU, F_OK) == 0) {
-        is_pkg_temp_present = true;
-        ALOGI("SOC package temperature is available\n");
-    }
 
     while (1) {
         if (is_vsock_present) {
             res = 0;
             recv_vsock(&vsock_fd);
         } else {
-            if (is_pkg_temp_present) {
-                res = get_soc_pkg_temperature(&temp);
-            } else {
-                // If SOC package temperature is not available, get max core temperature
-                AllCpuTemperatures temps = get_cpu_temperatures(first_iteration_logging_enabled);
-                if (first_iteration_logging_enabled) {
-                    first_iteration_logging_enabled = false; // Disable detailed logging after first successful run
-                }
-                temp = temps.max_core_temp;
-                res = 0;
+            res = get_cpu_temperature(&temp, first_iteration_logging_enabled);
+            if (first_iteration_logging_enabled) {
+                first_iteration_logging_enabled = false;
             }
             kTemp_2_0.value = temp;
         }
